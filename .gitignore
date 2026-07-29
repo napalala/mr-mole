@@ -1,0 +1,15 @@
+.build/
+DerivedData/
+*.app
+*.dmg
+*.zip
+*.xcuserstate
+.DS_Store
+Resources/*-source*.png
+
+# Never commit local tunnel configuration or private keys.
+profiles.json
+*.pem
+*.key
+id_ed25519
+id_rsa

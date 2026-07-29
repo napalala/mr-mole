@@ -1,0 +1,12 @@
+[
+  {
+    "name": "Example RDP",
+    "sshHost": "vps.example.com",
+    "sshUser": "tunnel",
+    "sshPort": 22,
+    "targetHost": "10.0.0.25",
+    "targetPort": 3389,
+    "localPort": 3391,
+    "identityFile": "~/.ssh/id_ed25519"
+  }
+]
