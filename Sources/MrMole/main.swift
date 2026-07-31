@@ -11,6 +11,23 @@ struct TunnelProfile: Codable, Equatable {
     var targetPort: Int
     var localPort: Int
     var identityFile: String
+
+    var isComplete: Bool {
+        !name.trimmed.isEmpty &&
+        !sshHost.trimmed.isEmpty &&
+        !sshUser.trimmed.isEmpty &&
+        sshPort > 0 &&
+        !targetHost.trimmed.isEmpty &&
+        targetPort > 0 &&
+        localPort > 0 &&
+        !identityFile.trimmed.isEmpty
+    }
+}
+
+extension String {
+    var trimmed: String {
+        trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 final class ProfileStore {
@@ -63,6 +80,12 @@ final class TunnelController {
     }
 
     func start(_ profile: TunnelProfile) {
+        guard profile.isComplete else {
+            states[profile.id] = "incomplete"
+            onChange?()
+            NSSound.beep()
+            return
+        }
         guard !isRunning(profile.id) else { return }
         let task = Process()
         let errorPipe = Pipe()
@@ -112,7 +135,7 @@ final class TunnelController {
     }
 
     func startAll(_ profiles: [TunnelProfile]) {
-        profiles.forEach { start($0) }
+        profiles.filter(\.isComplete).forEach { start($0) }
     }
 }
 
@@ -249,8 +272,15 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     func numberOfRows(in tableView: NSTableView) -> Int { profiles.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = NSView()
+        let dot = NSView(frame: NSRect(x: 6, y: 7, width: 8, height: 8))
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+        dot.layer?.backgroundColor = profiles[row].isComplete
+            ? NSColor.systemGreen.cgColor
+            : NSColor.systemRed.cgColor
+        cell.addSubview(dot)
         let label = NSTextField(labelWithString: profiles[row].name)
-        label.frame = NSRect(x: 6, y: 2, width: 210, height: 20)
+        label.frame = NSRect(x: 20, y: 2, width: 196, height: 20)
         cell.addSubview(label)
         return cell
     }
@@ -263,17 +293,17 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
         nameField.stringValue = p.name
         sshHostField.stringValue = p.sshHost
         sshUserField.stringValue = p.sshUser
-        sshPortField.stringValue = String(p.sshPort)
+        sshPortField.stringValue = Self.portText(p.sshPort)
         targetHostField.stringValue = p.targetHost
-        targetPortField.stringValue = String(p.targetPort)
-        localPortField.stringValue = String(p.localPort)
+        targetPortField.stringValue = Self.portText(p.targetPort)
+        localPortField.stringValue = Self.portText(p.localPort)
         identityField.stringValue = p.identityFile
         identityField.toolTip = p.identityFile
     }
 
     @objc private func addProfile() {
-        profiles.append(TunnelProfile(name: "New connection", sshHost: "", sshUser: "", sshPort: 22,
-                                      targetHost: "", targetPort: 3389, localPort: 3391, identityFile: ""))
+        profiles.append(TunnelProfile(name: "New connection", sshHost: "", sshUser: "", sshPort: 0,
+                                      targetHost: "", targetPort: 0, localPort: 0, identityFile: ""))
         table.reloadData()
         table.selectRowIndexes(IndexSet(integer: profiles.count - 1), byExtendingSelection: false)
     }
@@ -295,23 +325,23 @@ final class SettingsWindowController: NSWindowController, NSTableViewDataSource,
     }
 
     @objc private func saveProfile() {
-        guard let index = selectedIndex,
-              let sshPort = Int(sshPortField.stringValue),
-              let targetPort = Int(targetPortField.stringValue),
-              let localPort = Int(localPortField.stringValue),
-              !nameField.stringValue.isEmpty,
-              !sshHostField.stringValue.isEmpty,
-              !sshUserField.stringValue.isEmpty,
-              !targetHostField.stringValue.isEmpty,
-              !identityField.stringValue.isEmpty else { NSSound.beep(); return }
-        profiles[index] = TunnelProfile(id: profiles[index].id, name: nameField.stringValue,
-                                        sshHost: sshHostField.stringValue, sshUser: sshUserField.stringValue,
-                                        sshPort: sshPort, targetHost: targetHostField.stringValue,
+        guard let index = selectedIndex else { NSSound.beep(); return }
+        let sshPort = Int(sshPortField.stringValue.trimmed) ?? 0
+        let targetPort = Int(targetPortField.stringValue.trimmed) ?? 0
+        let localPort = Int(localPortField.stringValue.trimmed) ?? 0
+        let name = nameField.stringValue.trimmed.isEmpty ? "New connection" : nameField.stringValue.trimmed
+        profiles[index] = TunnelProfile(id: profiles[index].id, name: name,
+                                        sshHost: sshHostField.stringValue.trimmed, sshUser: sshUserField.stringValue.trimmed,
+                                        sshPort: sshPort, targetHost: targetHostField.stringValue.trimmed,
                                         targetPort: targetPort, localPort: localPort,
-                                        identityFile: identityField.stringValue)
+                                        identityFile: identityField.stringValue.trimmed)
         ProfileStore.shared.save(profiles)
         table.reloadData()
         onSave?()
+    }
+
+    private static func portText(_ port: Int) -> String {
+        port > 0 ? String(port) : ""
     }
 }
 
@@ -371,10 +401,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        buildMainMenu()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "Mole"
         controller.onChange = { [weak self] in self?.rebuildMenu() }
         rebuildMenu()
+    }
+
+    private func buildMainMenu() {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit", action: #selector(quit), keyEquivalent: "q")
+        appMenu.items.last?.target = self
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        NSApp.mainMenu = mainMenu
     }
 
     private func rebuildMenu() {
@@ -413,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                   action: #selector(toggleProfile(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = profile.id
+            item.isEnabled = active || profile.isComplete
             menu.addItem(item)
         }
         if !profiles.isEmpty { menu.addItem(.separator()) }
