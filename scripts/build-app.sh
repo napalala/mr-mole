@@ -47,7 +47,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>LSUIElement</key>
     <true/>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.1</string>
+    <string>0.1.2</string>
     <key>CFBundleVersion</key>
     <string>1</string>
 </dict>
