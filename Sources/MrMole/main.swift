@@ -30,6 +30,79 @@ extension String {
     }
 }
 
+struct CommandResult {
+    let exitCode: Int32
+    let output: String
+
+    var succeeded: Bool { exitCode == 0 }
+}
+
+enum ConnectionHealth {
+    case unknown
+    case checking
+    case ready
+    case vpsFailed
+    case targetFailed
+
+    var marker: String {
+        switch self {
+        case .unknown: return "○"
+        case .checking: return "◌"
+        case .ready: return "●"
+        case .vpsFailed, .targetFailed: return "●"
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .unknown: return "not checked"
+        case .checking: return "checking"
+        case .ready: return "ready"
+        case .vpsFailed: return "VPS failed"
+        case .targetFailed: return "target failed"
+        }
+    }
+}
+
+enum CommandRunner {
+    static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval = 8) -> CommandResult {
+        let task = Process()
+        let outputPipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: executable)
+        task.arguments = arguments
+        task.standardOutput = outputPipe
+        task.standardError = outputPipe
+
+        do {
+            try task.run()
+        } catch {
+            return CommandResult(exitCode: 127, output: error.localizedDescription)
+        }
+
+        let finished = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in finished.signal() }
+        if finished.wait(timeout: .now() + timeout) == .timedOut {
+            task.terminate()
+            return CommandResult(exitCode: 124, output: "Timed out")
+        }
+
+        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
+        let output = String(data: data, encoding: .utf8)?.trimmed ?? ""
+        return CommandResult(exitCode: task.terminationStatus, output: output)
+    }
+}
+
+struct ProfileDiagnostic {
+    let vps: CommandResult
+    let target: CommandResult
+
+    var health: ConnectionHealth {
+        if !vps.succeeded { return .vpsFailed }
+        if !target.succeeded { return .targetFailed }
+        return .ready
+    }
+}
+
 final class ProfileStore {
     static let shared = ProfileStore()
 
@@ -72,6 +145,7 @@ extension JSONEncoder {
 final class TunnelController {
     private var processes: [UUID: Process] = [:]
     private(set) var states: [UUID: String] = [:]
+    private(set) var health: [UUID: ConnectionHealth] = [:]
     var onChange: (() -> Void)?
 
     func isRunning(_ id: UUID) -> Bool { processes[id]?.isRunning == true }
@@ -118,12 +192,14 @@ final class TunnelController {
             states[profile.id] = "error: \(error.localizedDescription)"
         }
         onChange?()
+        check(profile)
     }
 
     func stop(_ profile: TunnelProfile) {
         processes[profile.id]?.terminate()
         processes[profile.id] = nil
         states[profile.id] = "disconnected"
+        health[profile.id] = .unknown
         onChange?()
     }
 
@@ -131,11 +207,37 @@ final class TunnelController {
         processes.values.forEach { $0.terminate() }
         processes.removeAll()
         states.removeAll()
+        health.removeAll()
         onChange?()
     }
 
     func startAll(_ profiles: [TunnelProfile]) {
         profiles.filter(\.isComplete).forEach { start($0) }
+    }
+
+    func check(_ profile: TunnelProfile) {
+        guard profile.isComplete else { return }
+        health[profile.id] = .checking
+        onChange?()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let sshArguments = [
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=5",
+                "-o", "IdentitiesOnly=yes",
+                "-i", NSString(string: profile.identityFile).expandingTildeInPath,
+                "-p", String(profile.sshPort),
+                "\(profile.sshUser)@\(profile.sshHost)"
+            ]
+            let vps = CommandRunner.run("/usr/bin/ssh", sshArguments + ["true"], timeout: 8)
+            let target = CommandRunner.run("/usr/bin/ssh", sshArguments + [
+                "nc -vz -w 3 \(profile.targetHost) \(profile.targetPort)"
+            ], timeout: 10)
+            let diagnostic = ProfileDiagnostic(vps: vps, target: target)
+            DispatchQueue.main.async { [weak self] in
+                self?.health[profile.id] = diagnostic.health
+                self?.onChange?()
+            }
+        }
     }
 }
 
@@ -463,7 +565,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for profile in profiles {
             let active = controller.isActive(profile.id)
-            let item = NSMenuItem(title: "\(active ? "Stop" : "Start") \(profile.name)",
+            let health = controller.health[profile.id] ?? .unknown
+            let status = active ? " \(health.marker) \(health.label)" : ""
+            let item = NSMenuItem(title: "\(active ? "Stop" : "Start") \(profile.name)\(status)",
                                   action: #selector(toggleProfile(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = profile.id
